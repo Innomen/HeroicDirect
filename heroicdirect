@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""
+HeroicDirect — direct-launch tool for Heroic Games Launcher.
+
+Discovers games installed via Heroic (GOG, Epic/Legendary, Amazon/Nile,
+sideloaded), launches them via the heroic:// URI protocol handler, and
+generates .desktop entries so games appear in your application menu.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+HEROIC_CONFIG = Path.home() / ".config" / "heroic"
+APPS_DIR = Path.home() / ".local" / "share" / "applications"
+ICON_DIR = Path.home() / ".local" / "share" / "icons" / "heroicdirect"
+
+
+@dataclass
+class Game:
+    app_name: str
+    runner: str  # gog | legendary | nile | sideload
+    title: str
+    install_path: str
+    executable: str | None = None
+    icon_path: str | None = None
+
+    @property
+    def slug(self) -> str:
+        safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.title)
+        while "--" in safe:
+            safe = safe.replace("--", "-")
+        return safe.strip("-").lower() or self.app_name
+
+
+def _load_json(path: Path) -> dict | list | None:
+    try:
+        with path.open() as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def _title_lookup(library_path: Path, key: str = "app_name") -> dict[str, dict]:
+    data = _load_json(library_path) or {}
+    games = data.get("games", []) if isinstance(data, dict) else []
+    return {g.get(key): g for g in games if g.get(key)}
+
+
+def _find_game_icon(install_path: str, app_name: str) -> str | None:
+    p = Path(install_path)
+    if not p.is_dir():
+        return None
+    candidates = [
+        p / f"goggame-{app_name}.ico",
+        *p.glob("*.ico"),
+        *p.glob("*.png"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
+
+
+def discover_games() -> list[Game]:
+    games: list[Game] = []
+
+    # GOG
+    gog_installed = _load_json(HEROIC_CONFIG / "gog_store" / "installed.json") or {}
+    gog_titles = _title_lookup(HEROIC_CONFIG / "store_cache" / "gog_library.json")
+    for entry in gog_installed.get("installed", []):
+        app = entry.get("appName")
+        if not app:
+            continue
+        meta = gog_titles.get(app, {})
+        games.append(
+            Game(
+                app_name=app,
+                runner="gog",
+                title=meta.get("title") or app,
+                install_path=entry.get("install_path", ""),
+                executable=entry.get("executable") or None,
+                icon_path=_find_game_icon(entry.get("install_path", ""), app),
+            )
+        )
+
+    # Epic / Legendary
+    epic_installed = _load_json(HEROIC_CONFIG / "legendaryConfig" / "legendary" / "installed.json") or {}
+    epic_titles = _title_lookup(HEROIC_CONFIG / "store_cache" / "legendary_library.json")
+    if isinstance(epic_installed, dict):
+        for app, entry in epic_installed.items():
+            meta = epic_titles.get(app, {})
+            games.append(
+                Game(
+                    app_name=app,
+                    runner="legendary",
+                    title=meta.get("title") or entry.get("title") or app,
+                    install_path=entry.get("install_path", ""),
+                    executable=entry.get("executable") or None,
+                    icon_path=_find_game_icon(entry.get("install_path", ""), app),
+                )
+            )
+
+    # Amazon / Nile
+    nile_installed = _load_json(HEROIC_CONFIG / "nile_config" / "installed.json") or []
+    nile_titles = _title_lookup(HEROIC_CONFIG / "store_cache" / "nile_library.json")
+    if isinstance(nile_installed, list):
+        for entry in nile_installed:
+            app = entry.get("id") or entry.get("appName")
+            if not app:
+                continue
+            meta = nile_titles.get(app, {})
+            games.append(
+                Game(
+                    app_name=app,
+                    runner="nile",
+                    title=meta.get("title") or app,
+                    install_path=entry.get("path", ""),
+                    icon_path=_find_game_icon(entry.get("path", ""), app),
+                )
+            )
+
+    # Sideloaded
+    sideload = _load_json(HEROIC_CONFIG / "sideload_apps" / "library.json") or {}
+    for entry in sideload.get("games", []):
+        if not entry.get("is_installed"):
+            continue
+        app = entry.get("app_name")
+        if not app:
+            continue
+        install = entry.get("install", {})
+        games.append(
+            Game(
+                app_name=app,
+                runner="sideload",
+                title=entry.get("title") or app,
+                install_path=entry.get("folder_name", ""),
+                executable=install.get("executable"),
+            )
+        )
+
+    games.sort(key=lambda g: g.title.lower())
+    return games
+
+
+def find_game(query: str, games: list[Game]) -> Game | None:
+    q = query.strip().lower()
+    for g in games:
+        if g.app_name == query:
+            return g
+    matches = [g for g in games if q in g.title.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        print(f"Ambiguous query '{query}'. Matches:", file=sys.stderr)
+        for g in matches:
+            print(f"  [{g.runner}] {g.app_name}  {g.title}", file=sys.stderr)
+        return None
+    return None
+
+
+def launch_uri(game: Game) -> str:
+    return f"heroic://launch/{game.runner}/{game.app_name}"
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    games = discover_games()
+    if not games:
+        print("No installed Heroic games found.")
+        return 1
+    width = max(len(g.app_name) for g in games)
+    for g in games:
+        print(f"{g.runner:9}  {g.app_name:<{width}}  {g.title}")
+    return 0
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    games = discover_games()
+    game = find_game(args.query, games)
+    if not game:
+        print(f"No game matching '{args.query}'.", file=sys.stderr)
+        return 1
+    uri = launch_uri(game)
+    print(f"Launching {game.title} via {uri}")
+    try:
+        subprocess.Popen(
+            ["xdg-open", uri],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        print("xdg-open not found. Install xdg-utils.", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _ensure_png_icon(game: Game) -> str | None:
+    """Return a usable icon path, converting .ico -> .png if needed."""
+    if not game.icon_path:
+        return None
+    src = Path(game.icon_path)
+    if src.suffix.lower() == ".png":
+        return str(src)
+    if src.suffix.lower() == ".ico":
+        ICON_DIR.mkdir(parents=True, exist_ok=True)
+        out = ICON_DIR / f"{game.runner}-{game.app_name}.png"
+        if out.exists():
+            return str(out)
+        for tool, cmd in (
+            ("magick", ["magick", str(src), str(out)]),
+            ("convert", ["convert", str(src), str(out)]),
+            ("icotool", ["icotool", "-x", "-o", str(ICON_DIR), str(src)]),
+        ):
+            if shutil.which(tool):
+                try:
+                    subprocess.run(cmd, check=True, capture_output=True)
+                    if out.exists():
+                        return str(out)
+                    # icotool extracts multiple PNGs; pick the largest
+                    extracted = sorted(
+                        ICON_DIR.glob(f"{src.stem}_*.png"),
+                        key=lambda p: p.stat().st_size,
+                        reverse=True,
+                    )
+                    if extracted:
+                        extracted[0].rename(out)
+                        for leftover in ICON_DIR.glob(f"{src.stem}_*.png"):
+                            leftover.unlink(missing_ok=True)
+                        return str(out)
+                except subprocess.CalledProcessError:
+                    continue
+        return str(src)  # fall back; some DEs read .ico
+    return str(src)
+
+
+def write_desktop(game: Game, force: bool = False) -> Path:
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    path = APPS_DIR / f"heroicdirect-{game.slug}.desktop"
+    if path.exists() and not force:
+        raise FileExistsError(path)
+    icon = _ensure_png_icon(game) or "applications-games"
+    contents = (
+        "[Desktop Entry]\n"
+        f"Name={game.title}\n"
+        f"Comment=Launch via Heroic (HeroicDirect)\n"
+        f"Exec=xdg-open {launch_uri(game)}\n"
+        f"Icon={icon}\n"
+        "Terminal=false\n"
+        "Type=Application\n"
+        "Categories=Game;\n"
+        f"X-HeroicDirect-Runner={game.runner}\n"
+        f"X-HeroicDirect-AppName={game.app_name}\n"
+    )
+    path.write_text(contents)
+    path.chmod(0o755)
+    return path
+
+
+def cmd_shortcut(args: argparse.Namespace) -> int:
+    games = discover_games()
+    game = find_game(args.query, games)
+    if not game:
+        print(f"No game matching '{args.query}'.", file=sys.stderr)
+        return 1
+    try:
+        path = write_desktop(game, force=args.force)
+    except FileExistsError as e:
+        print(f"Already exists: {e}. Use --force to overwrite.", file=sys.stderr)
+        return 1
+    print(f"Wrote {path}")
+    _refresh_desktop_db()
+    return 0
+
+
+def cmd_shortcut_all(args: argparse.Namespace) -> int:
+    games = discover_games()
+    if not games:
+        print("No installed Heroic games found.")
+        return 1
+    written = 0
+    for g in games:
+        try:
+            path = write_desktop(g, force=args.force)
+            print(f"Wrote {path}")
+            written += 1
+        except FileExistsError:
+            print(f"Skipped (exists): {g.title}")
+    _refresh_desktop_db()
+    print(f"Done. {written} shortcut(s) written.")
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    removed = 0
+    for path in APPS_DIR.glob("heroicdirect-*.desktop"):
+        if args.query and args.query.lower() not in path.stem.lower():
+            continue
+        path.unlink()
+        print(f"Removed {path}")
+        removed += 1
+    _refresh_desktop_db()
+    print(f"Removed {removed} shortcut(s).")
+    return 0
+
+
+def _refresh_desktop_db() -> None:
+    if shutil.which("update-desktop-database"):
+        subprocess.run(
+            ["update-desktop-database", str(APPS_DIR)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="heroicdirect",
+        description="Direct-launch Heroic Games Launcher games and manage app-menu shortcuts.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="List installed Heroic games.").set_defaults(func=cmd_list)
+
+    p_launch = sub.add_parser("launch", help="Launch a game by id or title fragment.")
+    p_launch.add_argument("query")
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_sc = sub.add_parser("shortcut", help="Create a .desktop shortcut for one game.")
+    p_sc.add_argument("query")
+    p_sc.add_argument("--force", action="store_true", help="Overwrite if exists.")
+    p_sc.set_defaults(func=cmd_shortcut)
+
+    p_all = sub.add_parser("shortcut-all", help="Create shortcuts for every installed game.")
+    p_all.add_argument("--force", action="store_true", help="Overwrite existing shortcuts.")
+    p_all.set_defaults(func=cmd_shortcut_all)
+
+    p_rm = sub.add_parser("remove", help="Remove HeroicDirect-managed shortcuts.")
+    p_rm.add_argument("query", nargs="?", default="", help="Filter by slug substring; empty removes all.")
+    p_rm.set_defaults(func=cmd_remove)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
