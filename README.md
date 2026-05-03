@@ -27,7 +27,7 @@ making it the right primitive for "click once, play".
 ## Install
 
 ```sh
-git clone https://github.com/<you>/HeroicDirect.git
+git clone https://github.com/Innomen/HeroicDirect.git
 cd HeroicDirect
 ./install.sh
 ```
